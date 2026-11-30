@@ -306,8 +306,21 @@ const S = (v, n) => String(v == null ? '' : v).trim().slice(0, n);
 const mkey = (a, b) => a < b ? a + '-' + b : b + '-' + a;
 const otherOf = (k, me) => { const [a, b] = k.split('-').map(Number); return a === me ? b : a; };
 function emit(uid, ev) { const q = db.events[uid] || (db.events[uid] = []); const id = (q.length ? q[q.length - 1].id : 0) + 1; q.push(Object.assign({}, ev, { id, t: Date.now() })); if (q.length > 500) q.splice(0, q.length - 500); }
+/* Admin notes — the admin must get a message in EVERY case a new user signs
+   up or someone submits verification. The client's /api/events poll starts
+   at the latest event id on login, so notes created while the admin is
+   offline would never arrive through the poll alone; they are therefore
+   ALSO readable via GET /api/admin/panel/notes (unread only) and marked
+   read via POST /api/admin/panel/notes/read. */
+function adminUserId() { if (!ADMIN_EMAIL) return 0; const a = Object.values(db.users).find(x => x.contact && String(x.contact).toLowerCase() === ADMIN_EMAIL); return a ? a.id : 0; }
+function notifyAdmin(kind, userId, text) {
+  const adminId = adminUserId();
+  if (!adminId) { console.warn('admin note skipped: no admin user yet (' + kind + ')'); return; }
+  if (adminId === userId) return; // never notify the admin about himself
+  emit(adminId, { type: 'admin_note', kind, userId, text, read: false });
+}
 function isBlocked(a, b) { const A = db.users[a], B = db.users[b]; return !!((A && A.blocked[b]) || (B && B.blocked[a])); }
-function hasProfile(u) { return !!(u && u.me && u.me.name && u.me.age >= 18 && u.me.photos && u.me.photos.length > 0); }
+function hasProfile(u) { return !!(u && u.me && u.me.name && u.me.age >= 18 && u.me.photos && u.me.photos.length >= 3); } // min 3 photos (Dec 1 rule — do NOT deploy before the app UI ships)
 function matchesOf(uid) { return Object.keys(db.matches).filter(k => k.split('-').map(Number).includes(uid)); }
 function activeChats(uid) { return matchesOf(uid).filter(k => db.matches[k].msgs.some(m => m.from === uid)).length; }
 function viewMsg(m, uid) { const o = { f: m.from === uid ? 'me' : 'them', t: m.t }; if (m.text) o.text = m.text; if (m.img) o.img = m.img; if (m.audio) { o.audio = m.audio; o.dur = m.dur; } if (m.from === uid && m.readAt) o.read = true; return o; }
@@ -335,7 +348,7 @@ function publicProfile(u, viewer) {
   return { id: u.id, name: me.name, lastName: me.lastName || '', age: me.age, height: me.height || 0, country: tr ? tr.country : (me.country || ''), state: tr ? (tr.state || me.state || '') : (me.state || ''), city: tr ? tr.city : '', job: me.job, edu: me.edu || '', marital: me.marital || '', children: me.children || '', smoke: me.smoke || '', drink: me.drink || '', exercise: me.exercise || '', pets: me.pets || '', g: me.g, intent: me.intent, prayer: me.prayer, langs: me.langs || '', about: me.about, q: me.q || [], int: me.int || [],
     nationality: me.nationality || '', grewUp: me.grewUp || '', sect: me.sect || '', ethnicity: me.ethnicity || '', marriagePlans: me.marriagePlans || '', relocationPlans: me.relocationPlans || '', familyPlans: me.familyPlans || '', dress: me.dress || '', diet: me.diet || '', faith: me.faith || [], personality: me.personality || [], polygamy: me.polygamy || '', parents: me.parents || '', top3: me.top3 || '',
     joined: u.createdAt || 0, gold: isGold(u), filters: (viewer && isGold(viewer)) ? (me.myFilters || null) : null, seen: u.seen || 0, bornMuslim: (me.bornMuslim === true || me.bornMuslim === false) ? me.bornMuslim : null,
-    ver: u.ver === 2, priv: !!me.blur, womenFirst: !!me.womenFirst, photos: (!me.blur || unlocked) ? (me.photos || []) : [], dist: dist, online: Date.now() - (u.seen || 0) < 120000, boosted: isBoosted(u) };
+    ver: u.ver === 2, priv: !!me.blur, womenFirst: !!me.womenFirst, photos: (!me.blur || unlocked) ? (me.photos || []) : [], dist: dist, online: Date.now() - (u.seen || 0) < 120000, boosted: isBoosted(u), voiceIntro: me.voiceIntro || null };
 }
 function ownMe(u) { const o = Object.assign({}, u.me, { id: u.id, contact: u.contact, ver: u.ver, gold: isGold(u), done: true, joined: u.createdAt || 0 }); delete o.lat; delete o.lng; o.loc = validLoc(u.me.lat, u.me.lng); o.limits = limitsView(u); const promo = GOLD_ENABLED && Date.now() < GOLD_PROMO_UNTIL, realGold = !!u.gold && !(u.me && u.me.goldUntil && u.me.goldUntil <= Date.now()); o.goldPromo = promo && !realGold; if (promo && !realGold) o.goldUntil = GOLD_PROMO_UNTIL; o.goldEnabled = GOLD_ENABLED; return o; }
 function stateFor(u) {
@@ -366,6 +379,7 @@ const mediaUrl = n => PUBLIC_URL + '/media/' + n;
    for already-uploaded files and for voice audio, which is out of scope. */
 const SB_BUCKET = 'hamdam-photos';
 const VIDEO_BUCKET = 'hamdam-videos';
+const VOICE_BUCKET = 'hamdam-voice'; // public read; create in the Supabase dashboard (Storage) — the server cannot create buckets. Voice-intro uploads fall back to /media until it exists.
 const storagePublicPrefix = () => SB_URL + '/storage/v1/object/public/' + SB_BUCKET + '/';
 function isStoragePhotoUrl(x) {
   if (typeof x !== 'string' || !SB_URL) return false;
@@ -379,6 +393,21 @@ function isStorageVideoUrl(x) {
   if (!x.startsWith(SB_URL + '/storage/v1/object/public/' + VIDEO_BUCKET + '/')) return false;
   const rest = x.slice((SB_URL + '/storage/v1/object/public/' + VIDEO_BUCKET + '/').length);
   return rest.length > 0 && rest.length <= 200 && /^[A-Za-z0-9][A-Za-z0-9._\-\/]*$/.test(rest) && !rest.includes('..') && /\.(mp4|mov|webm)$/i.test(rest);
+}
+
+function isStorageVoiceUrl(x) {
+  if (typeof x !== 'string' || !SB_URL) return false;
+  if (!x.startsWith(SB_URL + '/storage/v1/object/public/' + VOICE_BUCKET + '/')) return false;
+  const rest = x.slice((SB_URL + '/storage/v1/object/public/' + VOICE_BUCKET + '/').length);
+  return rest.length > 0 && rest.length <= 200 && /^[A-Za-z0-9][A-Za-z0-9._\-\/]*$/.test(rest) && !rest.includes('..') && /\.(webm|ogg|m4a|mp3|wav)$/i.test(rest);
+}
+// A voice intro is either a hamdam-voice Storage URL, or a /media URL the
+// server itself issued (fallback when the bucket does not exist yet — the
+// URL must already be registered in u.media, as POST /api/media does).
+function isVoiceIntroUrl(x, u) {
+  if (isStorageVoiceUrl(x)) return true;
+  if (typeof x === 'string' && PUBLIC_URL && x.startsWith(PUBLIC_URL + '/media/') && u && Array.isArray(u.media) && u.media.includes(x)) return true;
+  return false;
 }
 
 /* ---------- routes ---------- */
@@ -426,8 +455,11 @@ async function verifyOtpEmail(contact, code) {
    Google Client Secret is never used here — it lives only in Supabase. */
 function sessionForContact(contact) {
   let u = Object.values(db.users).find(x => x.contact === contact);
-  if (!u) { u = db.users[db.seq] = { id: db.seq++, contact, me: null, ver: 0, gold: false, blocked: {}, reacts: {}, hist: [], unlocked: {}, media: [], createdAt: Date.now(), compliments: {}, reactAt: {}, visits: {} }; }
-  const token = crypto.randomBytes(32).toString('hex'); db.sessions[token] = { uid: u.id, iat: Date.now() }; save();
+  let created = false;
+  if (!u) { u = db.users[db.seq] = { id: db.seq++, contact, me: null, ver: 0, gold: false, blocked: {}, reacts: {}, hist: [], unlocked: {}, media: [], createdAt: Date.now(), compliments: {}, reactAt: {}, visits: {} }; created = true; }
+  const token = crypto.randomBytes(32).toString('hex'); db.sessions[token] = { uid: u.id, iat: Date.now() };
+  if (created) notifyAdmin('signup', u.id, 'New user signed up: ' + contact);
+  save();
   return token;
 }
 async function supabaseUserByToken(token) {
@@ -508,6 +540,13 @@ route('PUT', '/api/me', {}, (c) => {
     } else return c.err(400, 'travel_invalid');
   }
   const loc = parseLoc(b, prev);
+  // Voice intro: kept from the previous profile unless the client sends a
+  // new one (object) or null (delete). A bad value never breaks a save.
+  var voiceIntro = (prev.voiceIntro && typeof prev.voiceIntro === 'object') ? prev.voiceIntro : null;
+  if (b.voiceIntro !== undefined) {
+    if (b.voiceIntro === null) voiceIntro = null;
+    else if (b.voiceIntro && typeof b.voiceIntro === 'object' && isVoiceIntroUrl(b.voiceIntro.url, u) && +b.voiceIntro.dur >= 1 && +b.voiceIntro.dur <= 30) voiceIntro = { url: b.voiceIntro.url, dur: Math.round(+b.voiceIntro.dur), t: Date.now() };
+  }
   const photos = (Array.isArray(b.photos) ? b.photos : []).filter(x => u.media.includes(x)).slice(0, 6);
   u.me = {
     name: S(b.name, 24) || 'You', lastName: S(b.lastName, 24), age, country: S(b.country, 40), state: S(b.state, 40), job: S(b.job, 30), edu: S(b.edu, 40),
@@ -525,7 +564,7 @@ route('PUT', '/api/me', {}, (c) => {
     bornMuslim: b.bornMuslim === true ? true : b.bornMuslim === false ? false : (prev.bornMuslim === true || prev.bornMuslim === false ? prev.bornMuslim : null),
     q: Array.isArray(b.q) ? b.q.filter(function (x) { return Array.isArray(x) && x[0] && x[1]; }).map(function (x) { return [S(x[0], 60), S(x[1], 120)]; }).filter(function (x) { return x[0] && x[1]; }).slice(0, 5) : (Array.isArray(prev.q) ? prev.q : []),
     myFilters: (() => { const mf = b.myFilters; if (mf === undefined) return prev.myFilters || null; if (!mf || typeof mf !== 'object') return null; const pick = (src, keys) => { const o = {}; for (const k of keys) if (src[k] !== undefined) o[k] = src[k]; return o; }; return { f: pick(mf.f || {}, ['min', 'max', 'country', 'state', 'nationality', 'hmin', 'hmax', 'marital', 'children', 'grewUp', 'lang', 'edu', 'profession', 'int', 'marriagePlans', 'relocationPlans', 'familyPlans', 'prayer', 'dress', 'diet', 'smoke', 'drink', 'sect', 'ethnicity']), fg: pick(mf.fg || {}, ['liked', 'bio', 'online', 'goldMember', 'justJoined', 'priv', 'ver', 'born']), fmode: mf.fmode === 'gold' ? 'gold' : 'simple' }; })(),
-    goldUntil: prev.goldUntil || 0, boostUntil: prev.boostUntil || 0, verifyVideo: prev.verifyVideo || null, limits: normLimits(prev.limits), travel: travel, blur: !!b.blur, womenFirst: !!b.womenFirst, incog: !!b.incog, dist: b.dist !== false, theme: ['dark', 'light'].includes(b.theme) ? b.theme : '', lang: b.lang === 'en' ? 'en' : 'ps', photos
+    goldUntil: prev.goldUntil || 0, boostUntil: prev.boostUntil || 0, boostLastAt: prev.boostLastAt || 0, voiceIntro: voiceIntro, verifyVideo: prev.verifyVideo || null, limits: normLimits(prev.limits), travel: travel, blur: !!b.blur, womenFirst: !!b.womenFirst, incog: !!b.incog, dist: b.dist !== false, theme: ['dark', 'light'].includes(b.theme) ? b.theme : '', lang: b.lang === 'en' ? 'en' : 'ps', photos
   };
   if (loc.lat == null) { delete u.me.lat; delete u.me.lng; } else { u.me.lat = loc.lat; u.me.lng = loc.lng; }
   save(); c.json(200, { me: ownMe(u) });
@@ -686,6 +725,22 @@ route('POST', '/api/media-url', {}, (c) => {
   save(); c.json(200, { url });
 });
 
+/* ---------- voice intro (one per user, max 30 s) ----------
+   The client records with MediaRecorder and uploads the audio straight
+   to Supabase Storage (bucket hamdam-voice, public read — create it in
+   the dashboard; the server cannot create buckets) or, as a fallback,
+   to POST /api/media. This endpoint only registers the URL + duration
+   on the profile; the audio itself is validated by isVoiceIntroUrl. */
+route('POST', '/api/voice-intro', {}, (c) => {
+  const u = c.user;
+  if (!rate('voice-intro:' + u.id, 20, 3600000)) return c.err(429, 'rate_limited');
+  const url = c.body.url, dur = Math.round(+c.body.dur || 0);
+  if (typeof url !== 'string' || !isVoiceIntroUrl(url, u) || !(dur >= 1 && dur <= 30)) return c.err(400, 'bad_media');
+  u.me.voiceIntro = { url, dur, t: Date.now() };
+  if (!u.media.includes(url)) u.media.push(url);
+  save(); c.json(200, { ok: true, voiceIntro: u.me.voiceIntro });
+});
+
 route('POST', '/api/unmatch', {}, (c) => { delete db.matches[mkey(c.user.id, +c.body.id)]; save(); c.json(200, { ok: true }); });
 route('POST', '/api/block', {}, (c) => { const id = +c.body.id; if (db.users[id]) { c.user.blocked[id] = 1; c.user.reacts[id] = c.user.reacts[id] || 'pass'; if (c.user.hist.indexOf(id) < 0) c.user.hist.push(id); delete db.matches[mkey(c.user.id, id)]; save(); } c.json(200, { ok: true }); });
 route('POST', '/api/unblock', {}, (c) => { delete c.user.blocked[+c.body.id]; save(); c.json(200, { ok: true }); });
@@ -720,16 +775,22 @@ route('POST', '/api/verify', {}, (c) => {
   if (!selfie && !video) return c.err(400, 'bad_media');
   if (selfie) c.user.selfie = selfie;
   if (video) { c.user.me = c.user.me || {}; c.user.me.verifyVideo = video; }
-  c.user.ver = 1; save(); emit(c.user.id, { type: 'verify', status: 'pending' });
+  c.user.ver = 1; emit(c.user.id, { type: 'verify', status: 'pending' });
+  notifyAdmin('verify', c.user.id, 'Verification submitted by ' + ((c.user.me && c.user.me.name) || c.user.contact) + ' \u2014 review now');
+  save();
   c.json(200, { status: 'pending' });
 });
 route('POST', '/api/boost', {}, (c) => {
   const u = c.user;
-  if (!isGold(u)) return c.err(403, 'not_gold');
   const now = Date.now();
   if (u.me.boostUntil && u.me.boostUntil > now) return c.json(200, { ok: true, until: u.me.boostUntil, active: true }); // already boosted — keep the existing end time, do not extend
-  u.me.boostUntil = now + 3 * 3600000; save();
-  c.json(200, { ok: true, until: u.me.boostUntil });
+  // Free while HesabPay is not connected: 1 free Boost per 7 days, active
+  // 24 hours. No payment is taken here — when paid Boost is added, gate it
+  // there (HesabPay), not here.
+  const last = u.me.boostLastAt || 0, cd = 7 * 86400000;
+  if (last && now - last < cd) return c.json(403, { error: 'boost_cooldown', nextAt: last + cd });
+  u.me.boostUntil = now + 24 * 3600000; u.me.boostLastAt = now; save();
+  c.json(200, { ok: true, until: u.me.boostUntil, nextAt: now + cd });
 });
 route('POST', '/api/checkout', {}, async (c) => {
   if (DEV_GOLD) { c.user.gold = true; save(); return c.json(200, { ok: true, trial: true }); }
@@ -782,7 +843,7 @@ route('POST', '/api/hesabpay/webhook', { anon: true }, async (c) => {
   c.json(200, { ok: true, paid: true });
 });
 route('GET', '/api/config', { anon: true }, (c) => {
-  c.json(200, { supabaseUrl: SB_URL, supabaseAnonKey: SB_ANON, storageBucket: SB_BUCKET, videoBucket: VIDEO_BUCKET, storageConfigured: !!(SB_URL && SB_ANON), goldEnabled: GOLD_ENABLED });
+  c.json(200, { supabaseUrl: SB_URL, supabaseAnonKey: SB_ANON, storageBucket: SB_BUCKET, videoBucket: VIDEO_BUCKET, voiceBucket: VOICE_BUCKET, storageConfigured: !!(SB_URL && SB_ANON), goldEnabled: GOLD_ENABLED });
 });
 route('GET', '/api/health', { anon: true }, (c) => {
   c.json(200, { ok: true, store: USE_SB ? 'supabase' : 'json', time: Date.now() });
@@ -819,6 +880,15 @@ route('POST', '/api/admin/panel/verify', {}, requireAdmin(c => {
 }));
 route('GET', '/api/admin/panel/users', {}, requireAdmin(c => c.json(200, { users: listAdminUsers() })));
 route('GET', '/api/admin/panel/reports', {}, requireAdmin(c => c.json(200, { reports: listAdminReports() })));
+route('GET', '/api/admin/panel/notes', {}, requireAdmin(c => {
+  const q = db.events[c.user.id] || [];
+  c.json(200, { notes: q.filter(e => e.type === 'admin_note' && !e.read).map(e => ({ id: e.id, kind: e.kind, userId: e.userId, text: e.text, t: e.t })) });
+}));
+route('POST', '/api/admin/panel/notes/read', {}, requireAdmin(c => {
+  const q = db.events[c.user.id] || [];
+  q.forEach(e => { if (e.type === 'admin_note') e.read = true; });
+  save(); c.json(200, { ok: true });
+}));
 route('POST', '/api/admin/panel/report/resolve', {}, requireAdmin(c => {
   const r = db.reports.find(x => x.id === +c.body.id); if (!r) return c.err(404, 'bad_code');
   r.status = 'resolved'; save(); c.json(200, { ok: true });
