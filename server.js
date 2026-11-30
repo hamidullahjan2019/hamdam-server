@@ -217,8 +217,8 @@ async function sbUpsert(table, rows, onConflict) {
 async function sbDelete(table, col, val) {
   await sbReq('DELETE', '/rest/v1/' + table + '?' + col + '=eq.' + encodeURIComponent(val), undefined, 'return=minimal');
 }
-const userToRow = u => ({ id: u.id, contact: u.contact, me: u.me || null, ver: u.ver || 0, gold: !!u.gold, blocked: u.blocked || {}, reacts: u.reacts || {}, hist: u.hist || [], unlocked: u.unlocked || {}, media: u.media || [], selfie: u.selfie || null, seen: u.seen || 0, created_at: u.createdAt || 0, compliments: u.compliments || {}, react_at: u.reactAt || {}, visits: u.visits || {} });
-const userFromRow = r => ({ id: r.id, contact: r.contact, me: r.me, ver: r.ver, gold: !!r.gold, blocked: r.blocked || {}, reacts: r.reacts || {}, hist: r.hist || [], unlocked: r.unlocked || {}, media: r.media || [], createdAt: r.created_at || 0, seen: r.seen || 0, selfie: r.selfie || undefined, compliments: r.compliments || {}, reactAt: r.react_at || {}, visits: r.visits || {} });
+const userToRow = u => ({ id: u.id, contact: u.contact, me: u.me || null, ver: u.ver || 0, gold: !!u.gold, blocked: u.blocked || {}, reacts: u.reacts || {}, hist: u.hist || [], unlocked: u.unlocked || {}, media: u.media || [], selfie: u.selfie || null, seen: u.seen || 0, created_at: u.createdAt || 0, compliments: u.compliments || {}, react_at: u.reactAt || {}, visits: u.visits || {}, photoReqs: u.photoReqs || {} });
+const userFromRow = r => ({ id: r.id, contact: r.contact, me: r.me, ver: r.ver, gold: !!r.gold, blocked: r.blocked || {}, reacts: r.reacts || {}, hist: r.hist || [], unlocked: r.unlocked || {}, media: r.media || [], createdAt: r.created_at || 0, seen: r.seen || 0, selfie: r.selfie || undefined, compliments: r.compliments || {}, reactAt: r.react_at || {}, visits: r.visits || {}, photoReqs: r.photoReqs || {} });
 const reportToRow = r => ({ id: r.id, t: r.t, by_user: r.by, about: r.about, reason: r.reason || '', context: r.context || [], status: r.status || 'open' });
 const reportFromRow = r => ({ id: r.id, t: r.t, by: r.by_user, about: r.about, reason: r.reason, context: r.context || [], status: r.status });
 async function storeLoad() {               // Supabase -> in-memory db (throws on failure)
@@ -352,13 +352,13 @@ function publicProfile(u, viewer) {
 }
 function ownMe(u) { const o = Object.assign({}, u.me, { id: u.id, contact: u.contact, ver: u.ver, gold: isGold(u), done: true, joined: u.createdAt || 0 }); delete o.lat; delete o.lng; o.loc = validLoc(u.me.lat, u.me.lng); o.limits = limitsView(u); const promo = GOLD_ENABLED && Date.now() < GOLD_PROMO_UNTIL, realGold = !!u.gold && !(u.me && u.me.goldUntil && u.me.goldUntil <= Date.now()); o.goldPromo = promo && !realGold; if (promo && !realGold) o.goldUntil = GOLD_PROMO_UNTIL; o.goldEnabled = GOLD_ENABLED; return o; }
 function stateFor(u) {
-  const matches = {}; for (const k of matchesOf(u.id)) { const m = db.matches[k], o = otherOf(k, u.id); matches[o] = { t: m.t, unread: m.msgs.filter(x => x.from !== u.id && !x.readAt).length, msgs: m.msgs.map(x => viewMsg(x, u.id)) }; }
+  const matches = {}; for (const k of matchesOf(u.id)) { const m = db.matches[k], o = otherOf(k, u.id); matches[o] = { t: m.t, firstReal: m.firstReal || 0, unread: m.msgs.filter(x => x.from !== u.id && !x.readAt).length, msgs: m.msgs.map(x => viewMsg(x, u.id)) }; }
   const acted = {}; for (const k in u.reacts) acted[k] = u.reacts[k];
   const blockedUsers = Object.keys(u.blocked || {}).map(k => { const b = db.users[+k]; return b ? { id: b.id, name: (b.me && b.me.name) || '' } : null; }).filter(Boolean);
   return { matches, blocked: u.blocked, blockedUsers, acted, unlocked: u.unlocked || {}, notifs: [], limits: limitsView(u) };
 }
-const MEDIA_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/wav': 'wav' };
-const EXT_TYPE = { jpg: 'image/jpeg', png: 'image/png', webm: 'audio/webm', ogg: 'audio/ogg', m4a: 'audio/mp4', mp3: 'audio/mpeg', wav: 'audio/wav' };
+const MEDIA_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'video/mp4': 'mp4', 'video/quicktime': 'mov' };
+const EXT_TYPE = { jpg: 'image/jpeg', png: 'image/png', webm: 'audio/webm', ogg: 'audio/ogg', m4a: 'audio/mp4', mp3: 'audio/mpeg', wav: 'audio/wav', mp4: 'video/mp4', mov: 'video/quicktime' };
 function saveDataUrl(dataUrl, maxBytes, allowed) {
   const m = /^data:([a-z]+\/[a-z0-9.+-]+)(?:;[^,;]*)*;base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
   if (!m || !MEDIA_EXT[m[1]] || (allowed && !m[1].startsWith(allowed))) return null;
@@ -561,7 +561,7 @@ route('PUT', '/api/me', {}, (c) => {
     if (b.voiceIntro === null) voiceIntro = null;
     else if (b.voiceIntro && typeof b.voiceIntro === 'object' && isVoiceIntroUrl(b.voiceIntro.url, u) && +b.voiceIntro.dur >= 1 && +b.voiceIntro.dur <= 30) voiceIntro = { url: b.voiceIntro.url, dur: Math.round(+b.voiceIntro.dur), t: Date.now() };
   }
-  const photos = (Array.isArray(b.photos) ? b.photos : []).filter(x => u.media.includes(x)).slice(0, 6);
+  const photos = [...new Set((Array.isArray(b.photos) ? b.photos : []).filter(x => u.media.includes(x)))].slice(0, 6);
   u.me = {
     name: S(b.name, 24) || 'You', lastName: S(b.lastName, 24), age, country: S(b.country, 40), state: S(b.state, 40), job: S(b.job, 30), edu: S(b.edu, 40),
     marital: ['single', 'divorced', 'widowed', 'engaged', 'married', 'separated', 'annulled'].includes(b.marital) ? b.marital : '', children: ['none', 'have', 'want'].includes(b.children) ? b.children : '',
@@ -594,7 +594,7 @@ route('GET', '/api/profiles', {}, (c) => {
   const u = c.user; if (!hasProfile(u)) return c.json(200, { profiles: [] });
   const want = u.me.g === 'm' ? 'f' : 'm', out = [];
   for (const o of Object.values(db.users)) {
-    if (o.id === u.id || !hasProfile(o) || o.me.g !== want || isBlocked(u.id, o.id)) continue;
+    if (o.id === u.id || u.reacts[o.id] || !hasProfile(o) || o.me.g !== want || isBlocked(u.id, o.id)) continue;
     const likedMe = o.reacts[u.id] === 'like' || o.reacts[u.id] === 'super';
     if (o.me.incog && !likedMe) continue;
     out.push(publicProfile(o, u));
@@ -629,6 +629,28 @@ route('POST', '/api/react', {}, (c) => {
   if (!hasProfile(u)) return c.err(400, 'no_profile');
   if (!['like', 'pass', 'super'].includes(kind) || !hasProfile(o) || o.id === u.id || o.me.g === u.me.g || isBlocked(u.id, id)) return c.err(400, 'blocked');
   if (!rate('react:' + u.id, 300, 3600000)) return c.err(429, 'rate_limited');
+  const prev = u.reacts[id];
+  // Idempotent re-react: tapping Like/Super again on the same person must
+  // not consume another like or duplicate history. A like<->super change
+  // is a free kind update (already paid for this person); only a
+  // pass->like (or fresh) react consumes. match:false avoids the client
+  // newMatch() path, which would wipe an existing chat in state.
+  if (prev === kind) return c.json(200, { match: false, msgs: null, limits: limitsView(u) });
+  if (prev === 'like' || prev === 'super') {
+    if (kind === 'pass') {
+      // Pass after a like takes the like back: clear the compliment, drop
+      // the match when it has no messages (mirror /api/undo), keep the
+      // chat when messages exist. The pass itself stays in history so
+      // Rewind can bring the card back.
+      if (u.compliments) delete u.compliments[id];
+      const pk = mkey(u.id, id), pm = db.matches[pk];
+      if (pm && !pm.msgs.length) delete db.matches[pk];
+      u.reacts[id] = kind; u.hist.push(id); u.reactAt = u.reactAt || {}; u.reactAt[id] = Date.now();
+      save(); return c.json(200, { match: false, msgs: null, limits: limitsView(u) });
+    }
+    u.reacts[id] = kind; u.reactAt = u.reactAt || {}; u.reactAt[id] = Date.now();
+    save(); return c.json(200, { match: false, msgs: null, limits: limitsView(u) });
+  }
   const compliment = S(c.body.compliment, 120);
   const limitBlock = consumeLimits(u, kind !== 'pass', !!(compliment && kind !== 'pass'));
   if (limitBlock) return c.json(403, { error: 'limit_reached', kind: limitBlock.kind, resetAt: limitBlock.resetAt });
@@ -657,8 +679,8 @@ route('POST', '/api/react', {}, (c) => {
 route('POST', '/api/compliment', {}, (c) => {
   const u = c.user, id = +c.body.id, o = db.users[id];
   const text = S(c.body.text, 120);
-  if (!text || !o || o.id === u.id || o.me.g === u.me.g || isBlocked(u.id, id)) return c.err(400, 'blocked');
   if (!hasProfile(u) || !hasProfile(o)) return c.err(400, 'no_profile');
+  if (!text || !o || o.id === u.id || o.me.g === u.me.g || isBlocked(u.id, id)) return c.err(400, 'blocked');
   if (!u.reacts[id] || u.reacts[id] === 'pass') return c.err(400, 'not_liked');
   const limitBlock = consumeLimits(u, false, true);
   if (limitBlock) return c.json(403, { error: 'limit_reached', kind: limitBlock.kind, resetAt: limitBlock.resetAt });
@@ -676,7 +698,9 @@ route('POST', '/api/visit', {}, (c) => {
 });
 route('GET', '/api/visits', {}, (c) => {
   const u = c.user, out = [], now = Date.now();
-  for (const k in (u.visits || {})) { const t = u.visits[k]; if (now - t > 30 * 86400000) { delete u.visits[k]; continue; } const v = db.users[+k]; if (v && hasProfile(v) && !isBlocked(u.id, v.id)) out.push({ id: v.id, t }); }
+  let pruned = false;
+  for (const k in (u.visits || {})) { const t = u.visits[k]; if (now - t > 30 * 86400000) { delete u.visits[k]; pruned = true; continue; } const v = db.users[+k]; if (v && hasProfile(v) && !isBlocked(u.id, v.id)) out.push({ id: v.id, t }); }
+  if (pruned) save();
   out.sort((a, b) => b.t - a.t); c.json(200, out);
 });
 route('POST', '/api/reset-history', {}, (c) => {
@@ -685,8 +709,25 @@ route('POST', '/api/reset-history', {}, (c) => {
 route('POST', '/api/undo', {}, (c) => {
   const u = c.user; if (!isGold(u)) return c.err(403, 'not_gold');
   const id = u.hist.pop(); if (!id) return c.json(200, { id: 0 });
-  delete u.reacts[id]; const k = mkey(u.id, id), m = db.matches[k]; if (m && !m.msgs.length) delete db.matches[k];
-  save(); c.json(200, { id });
+  const kind = u.reacts[id]; // the undone action's kind: like/super consumed a like, pass did not
+  delete u.reacts[id]; if (u.compliments) delete u.compliments[id]; // take back the undone compliment text too
+  const k = mkey(u.id, id), m = db.matches[k];
+  let matchGone = !m;
+  if (m && !m.msgs.length) { delete db.matches[k]; matchGone = true; }
+  // Refund ONE like only when the like is fully taken back (no match, or
+  // the match was deleted with it). If the chat stays (messages exist),
+  // the like bought that conversation and is NOT refunded. Compliments
+  // are a daily allowance and are NOT refunded (refunding them would
+  // allow spam).
+  if ((kind === 'like' || kind === 'super') && matchGone) {
+    if (u.me && typeof u.me === 'object') {
+      const l = normLimits(u.me.limits);
+      l.likesUsed = Math.max(0, l.likesUsed - 1);
+      if (!l.likesUsed) l.likesResetAt = 0;
+      u.me.limits = l;
+    }
+  }
+  save(); c.json(200, { id, limits: limitsView(u) });
 });
 
 route('POST', '/api/messages', {}, (c) => {
@@ -696,7 +737,7 @@ route('POST', '/api/messages', {}, (c) => {
   const first = !m.msgs.some(x => x.from === u.id);
   if (first && activeChats(u.id) >= (isGold(u) ? 10 : 5)) return c.err(403, 'chat_limit');
   if (first && o.me.g === 'f' && o.me.womenFirst && !m.msgs.some(x => x.from === to)) return c.err(403, 'women_first');
-  if (!m.msgs.length && Date.now() - m.t > 48 * 3600000) return c.err(403, 'match_expired'); // the first message must go within 48h of matching
+  if (!m.firstReal && Date.now() - m.t > 48 * 3600000) return c.err(403, 'match_expired'); // the first REAL message must go within 48h of matching (a compliment auto-pushed at match time does not count)
   const cid = typeof c.body.cid === 'string' ? c.body.cid.slice(0, 64) : '';
   if (cid) { const dup = m.msgs.find(x => x.cid === cid && x.from === u.id); if (dup) return c.json(200, { msg: { t: dup.t }, dup: true }); } // retry after a lost response — do not store twice
   const msg = { from: u.id, t: Date.now() };
@@ -707,6 +748,7 @@ route('POST', '/api/messages', {}, (c) => {
   else if (c.body.audio && (u.media.includes(c.body.audio) || isVoiceIntroUrl(c.body.audio, u))) { if (!u.media.includes(c.body.audio)) u.media.push(c.body.audio); msg.audio = c.body.audio; msg.dur = Math.min(600, Math.max(1, +c.body.dur || 1)); }
   else return c.err(400, 'empty');
   m.msgs.push(msg);
+  if (!m.firstReal) m.firstReal = msg.t; // first real message sent in this match
   let held = null;
   if (first && u.me.g === 'f') { const him = db.users[to]; if (him && him.compliments && him.compliments[u.id]) { const ct = him.compliments[u.id].text; if (ct && !m.msgs.some(x => x.text === ct && x.from === to)) { held = { from: to, t: Date.now(), text: ct }; m.msgs.push(held); } } } // a compliment held by women-first is delivered after her first message, so hers stays first
   emit(to, { type: 'message', from: u.id, msg: viewMsg(msg, to) }); save();
@@ -781,10 +823,23 @@ route('POST', '/api/voice-intro', {}, (c) => {
   save(); c.json(200, { ok: true, voiceIntro: u.me.voiceIntro });
 });
 
-route('POST', '/api/unmatch', {}, (c) => { delete db.matches[mkey(c.user.id, +c.body.id)]; save(); c.json(200, { ok: true }); });
-route('POST', '/api/block', {}, (c) => { const id = +c.body.id; if (db.users[id]) { c.user.blocked[id] = 1; c.user.reacts[id] = c.user.reacts[id] || 'pass'; if (c.user.hist.indexOf(id) < 0) c.user.hist.push(id); delete db.matches[mkey(c.user.id, id)]; save(); } c.json(200, { ok: true }); });
+// Break every tie between two users (unmatch/block): no match, no reacts,
+// no stored compliments, and neither appears in the other's undo history —
+// so one side alone can never instantly re-match.
+function clearTie(a, b) {
+  delete db.matches[mkey(a.id, b.id)];
+  if (a.reacts) delete a.reacts[b.id];
+  if (b.reacts) delete b.reacts[a.id];
+  if (a.compliments) delete a.compliments[b.id];
+  if (b.compliments) delete b.compliments[a.id];
+  if (Array.isArray(a.hist)) a.hist = a.hist.filter(function (x) { return x !== b.id; });
+  if (Array.isArray(b.hist)) b.hist = b.hist.filter(function (x) { return x !== a.id; });
+}
+route('POST', '/api/unmatch', {}, (c) => { const o = db.users[+c.body.id]; delete db.matches[mkey(c.user.id, +c.body.id)]; if (o) clearTie(c.user, o); save(); c.json(200, { ok: true }); });
+route('POST', '/api/block', {}, (c) => { const id = +c.body.id, o = db.users[id]; if (o) { c.user.blocked[id] = 1; clearTie(c.user, o); save(); } c.json(200, { ok: true }); });
 route('POST', '/api/unblock', {}, (c) => { delete c.user.blocked[+c.body.id]; save(); c.json(200, { ok: true }); });
 route('POST', '/api/report', {}, (c) => {
+  if (!rate('report:' + c.user.id, 5, 3600000)) return c.err(429, 'rate_limited');
   const id = +c.body.id; if (!db.users[id]) return c.err(400, 'blocked');
   const m = db.matches[mkey(c.user.id, id)];
   db.reports.push({ id: db.reports.length + 1, t: Date.now(), by: c.user.id, about: id, reason: S(c.body.reason, 80), context: m ? m.msgs.slice(-20) : [], status: 'open' });
@@ -803,15 +858,30 @@ route('POST', '/api/report-problem', {}, (c) => {
 });
 
 route('POST', '/api/photo-request', {}, (c) => {
-  const u = c.user, id = +c.body.id;
-  if (!db.matches[mkey(u.id, id)] || isBlocked(u.id, id)) return c.json(200, { status: 'no_match' });   // only matches can unlock — no dead-end request
-  u.unlocked[id] = 1; save(); c.json(200, { status: 'approved' });
+  const u = c.user, id = +c.body.id, o = db.users[id];
+  if (!o || !db.matches[mkey(u.id, id)] || isBlocked(u.id, id)) return c.json(200, { status: 'no_match' });
+  if (u.unlocked[id]) return c.json(200, { status: 'approved' }); // already unlocked
+  // The owner must approve: store a pending request and notify them.
+  // Nothing is unlocked here — the old code self-approved silently.
+  o.photoReqs = o.photoReqs || {}; o.photoReqs[u.id] = { t: Date.now() };
+  emit(id, { type: 'photo_request', from: u.id });
+  save(); c.json(200, { status: 'pending' });
+});
+route('POST', '/api/photo-request/respond', {}, (c) => {
+  const u = c.user, id = +c.body.id, approve = c.body.approve === true, o = db.users[id];
+  if (!o || !u.photoReqs || !u.photoReqs[id]) return c.json(200, { ok: false });
+  delete u.photoReqs[id];
+  if (approve) { o.unlocked = o.unlocked || {}; o.unlocked[u.id] = 1; emit(id, { type: 'photo_approved', from: u.id }); }
+  else emit(id, { type: 'photo_declined', from: u.id });
+  save(); c.json(200, { ok: true, approved: approve });
 });
 route('POST', '/api/verify', {}, (c) => {
+  if (c.user.ver === 2) return c.json(200, { status: 'approved' }); // already verified — re-submitting must not demote to pending
   let selfie = null, video = null;
   if (typeof c.body.selfie === 'string' && c.body.selfie && isStoragePhotoUrl(c.body.selfie)) selfie = c.body.selfie; // Storage URL (preferred — survives restarts)
   else if (typeof c.body.selfie === 'string' && c.body.selfie) { const name = saveDataUrl(c.body.selfie, 4e6, 'image/'); if (name) selfie = name; } // legacy disk upload (best effort)
   if (typeof c.body.video === 'string' && c.body.video && isStorageVideoUrl(c.body.video)) video = c.body.video; // Storage video URL
+  else if (typeof c.body.video === 'string' && c.body.video) { const name = saveDataUrl(c.body.video, 5e6, 'video/'); if (name) video = name; } // disk fallback when Storage is not configured (small videos only — bodies cap at 9 MB; webm stays Storage-only, .webm is audio)
   if (!selfie && !video) return c.err(400, 'bad_media');
   if (selfie) c.user.selfie = selfie;
   if (video) { c.user.me = c.user.me || {}; c.user.me.verifyVideo = video; }
@@ -902,7 +972,7 @@ const admin = fn => (c) => (ADMIN_KEY && c.req.headers['x-admin-key'] === ADMIN_
    ADMIN_EMAIL (case-insensitive). If ADMIN_EMAIL is unset, nobody is admin. */
 const isAdminUser = u => !!(ADMIN_EMAIL && u && u.contact && String(u.contact).toLowerCase() === ADMIN_EMAIL);
 const requireAdmin = fn => (c) => isAdminUser(c.user) ? fn(c) : c.err(403, 'forbidden');
-const pendingVerifications = () => Object.values(db.users).filter(u => u.ver === 1).map(u => ({ id: u.id, name: u.me && u.me.name, selfie: u.selfie || null, selfieUrl: u.selfie ? (u.selfie.indexOf('http') === 0 ? u.selfie : mediaUrl(u.selfie)) : null, video: (u.me && u.me.verifyVideo) || null, videoUrl: (u.me && u.me.verifyVideo) || null, photos: (u.me && u.me.photos) || [] }));
+const pendingVerifications = () => Object.values(db.users).filter(u => u.ver === 1).map(u => ({ id: u.id, name: u.me && u.me.name, selfie: u.selfie || null, selfieUrl: u.selfie ? (u.selfie.indexOf('http') === 0 ? u.selfie : mediaUrl(u.selfie)) : null, video: (u.me && u.me.verifyVideo) || null, videoUrl: (u.me && u.me.verifyVideo) ? (u.me.verifyVideo.indexOf('http') === 0 ? u.me.verifyVideo : mediaUrl(u.me.verifyVideo)) : null, photos: (u.me && u.me.photos) || [] }));
 const decideVerification = (id, approve) => { const u = db.users[+id]; if (!u) return null; u.ver = approve ? 2 : 0; emit(u.id, { type: 'verify', status: approve ? 'approved' : 'rejected' }); save(); return u; };
 const listAdminUsers = () => Object.values(db.users).map(u => ({ id: u.id, name: u.me && u.me.name, contact: u.contact, age: u.me && u.me.age, gold: isGold(u), ver: u.ver, joined: u.createdAt || 0 }));
 const listAdminReports = () => db.reports;
@@ -977,6 +1047,7 @@ const server = http.createServer((req, res) => {
   req.on('data', d => { size += d.length; if (size > 9e6) { req.destroy(); } else chunks.push(d); });
   req.on('end', () => {
     let body = {}; if (chunks.length) { try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e) { return err(res, 400, 'bad_json', req); } }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) body = {}; // JSON null/string/number/array is not a body object
     for (const r of routes) {
       if (r.method !== req.method) continue; const m = r.re.exec(url.pathname); if (!m) continue;
       const c = { req, body, ip, query: url.searchParams, params: m.groups || {}, json: (s, b) => json(res, s, b, req), err: (s, code) => err(res, s, code, req) };
