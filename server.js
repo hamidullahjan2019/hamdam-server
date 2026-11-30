@@ -672,7 +672,7 @@ route('POST', '/api/messages', {}, (c) => {
   if (cid) msg.cid = cid;
   if (c.body.text) msg.text = S(c.body.text, 2000);
   else if (c.body.img && u.media.includes(c.body.img)) msg.img = c.body.img;
-  else if (c.body.audio && u.media.includes(c.body.audio)) { msg.audio = c.body.audio; msg.dur = Math.min(600, Math.max(1, +c.body.dur || 1)); }
+  else if (c.body.audio && (u.media.includes(c.body.audio) || isVoiceIntroUrl(c.body.audio, u))) { if (!u.media.includes(c.body.audio)) u.media.push(c.body.audio); msg.audio = c.body.audio; msg.dur = Math.min(600, Math.max(1, +c.body.dur || 1)); }
   else return c.err(400, 'empty');
   m.msgs.push(msg);
   let held = null;
@@ -685,6 +685,13 @@ route('POST', '/api/typing', {}, (c) => {
   if (!o || !db.matches[mkey(u.id, to)] || isBlocked(u.id, to)) return c.json(200, { ok: true });
   if (!rate('typing:' + u.id, 20, 60000)) return c.err(429, 'rate_limited');
   emit(to, { type: 'typing', from: u.id });
+  c.json(200, { ok: true });
+});
+route('POST', '/api/recording', {}, (c) => {
+  const u = c.user, to = +c.body.to, o = db.users[to];
+  if (!o || !db.matches[mkey(u.id, to)] || isBlocked(u.id, to)) return c.json(200, { ok: true });
+  if (!rate('recording:' + u.id, 20, 60000)) return c.err(429, 'rate_limited');
+  emit(to, { type: 'recording', from: u.id });
   c.json(200, { ok: true });
 });
 route('POST', '/api/call/signal', {}, (c) => {
