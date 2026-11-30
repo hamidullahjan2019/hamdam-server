@@ -79,9 +79,9 @@ function isGold(u) { if (!u) return false; if (!GOLD_ENABLED) return false; if (
 function isBoosted(u) { return !!u && !!u.me && !!u.me.boostUntil && u.me.boostUntil > Date.now(); }
 
 /* ---------- like limits (Hamid's rules, 2026-11-09) ----------
-   Gold users: 30 likes; free users: 10 likes (a super-like counts as a
+   Gold users: 100 likes; free users: 10 likes (a super-like counts as a
    like). When an allowance runs out it refills 10h after running out.
-   Compliments: free users 1/day, Gold users unlimited. Stored in
+   Compliments: free users 0/day, Gold users 2/day. Stored in
    u.me.limits, inside the me JSONB like goldUntil, so it survives
    restarts in both Supabase mode (the existing me column - no schema
    change) and JSON-file mode; PUT /api/me preserves it like goldUntil.
@@ -363,7 +363,21 @@ function saveDataUrl(dataUrl, maxBytes, allowed) {
   const m = /^data:([a-z]+\/[a-z0-9.+-]+)(?:;[^,;]*)*;base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
   if (!m || !MEDIA_EXT[m[1]] || (allowed && !m[1].startsWith(allowed))) return null;
   const buf = Buffer.from(m[2], 'base64'); if (!buf.length || buf.length > maxBytes) return null;
-  const name = crypto.randomBytes(16).toString('hex') + '.' + MEDIA_EXT[m[1]];
+  // Sniff the audio magic bytes before choosing the extension: a client may
+  // label MP4/AAC bytes as audio/webm (iOS Safari MediaRecorder). Saving
+  // under the wrong extension makes GET /media serve the wrong Content-Type
+  // and the player shows Error. Photos are untouched (audio/* only).
+  let ext = MEDIA_EXT[m[1]];
+  if (m[1].indexOf('audio/') === 0) {
+    const sniffed = buf.length > 7 && buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70 ? 'audio/mp4'
+      : buf.length > 3 && buf[0] === 0x1A && buf[1] === 0x45 && buf[2] === 0xDF && buf[3] === 0xA3 ? 'audio/webm'
+      : buf.length > 3 && buf[0] === 0x4F && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53 ? 'audio/ogg'
+      : buf.length > 11 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x41 && buf[10] === 0x56 && buf[11] === 0x45 ? 'audio/wav'
+      : buf.length > 2 && buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33 ? 'audio/mpeg'
+      : buf.length > 1 && buf[0] === 0xFF && (buf[1] & 0xE0) === 0xE0 ? 'audio/mpeg' : null;
+    if (sniffed && MEDIA_EXT[sniffed]) ext = MEDIA_EXT[sniffed];
+  }
+  const name = crypto.randomBytes(16).toString('hex') + '.' + ext;
   fs.writeFileSync(path.join(UPLOADS, name), buf); return name;
 }
 const mediaUrl = n => PUBLIC_URL + '/media/' + n;
@@ -588,6 +602,23 @@ route('GET', '/api/profiles', {}, (c) => {
   out.sort(function (a, b) { return (b.boosted ? 1 : 0) - (a.boosted ? 1 : 0); });
   c.json(200, { profiles: out.slice(0, 200) });
 });
+route('GET', '/api/profile/:id', {}, (c) => {
+  // Single-profile fetch for the openProfile() fallback (profile-open bug):
+  // the deck only ever holds hasProfile opposite-gender profiles, so a
+  // match partner whose profile finished after the deck loaded, or an
+  // expired match, is not in the deck — the client fetches it here instead
+  // of dying on a null byId(). Access is deliberately narrow: a match OR
+  // deck-eligibility, nothing else. hasProfile / Discover rules untouched.
+  const u = c.user, id = +c.params.id, o = db.users[id];
+  if (!o || o.id === u.id || !u.me || !u.me.g) return c.err(404, 'not_found');
+  if (isBlocked(u.id, id)) return c.err(404, 'not_found');
+  const matched = !!db.matches[mkey(u.id, id)];
+  const want = u.me.g === 'm' ? 'f' : 'm';
+  const likedMe = o.reacts[u.id] === 'like' || o.reacts[u.id] === 'super';
+  const deckEligible = hasProfile(o) && o.me && o.me.g === want && !(o.me.incog && !likedMe);
+  if (!matched && !deckEligible) return c.err(404, 'not_found');
+  c.json(200, { profile: publicProfile(o, u) });
+});
 route('GET', '/api/likes-you', {}, (c) => {
   const u = c.user; if (!isGold(u)) return c.json(200, { ids: [] }); const ids = []; // free users get an empty list (the live app has no 403 handler here — a 403 breaks its boot)
   for (const o of Object.values(db.users)) { if (o.id !== u.id && hasProfile(o) && !isBlocked(u.id, o.id) && (o.reacts[u.id] === 'like' || o.reacts[u.id] === 'super') && !u.reacts[o.id]) ids.push({ id: o.id, t: (o.reactAt && o.reactAt[u.id]) || 0 }); }
@@ -670,7 +701,8 @@ route('POST', '/api/messages', {}, (c) => {
   if (cid) { const dup = m.msgs.find(x => x.cid === cid && x.from === u.id); if (dup) return c.json(200, { msg: { t: dup.t }, dup: true }); } // retry after a lost response — do not store twice
   const msg = { from: u.id, t: Date.now() };
   if (cid) msg.cid = cid;
-  if (c.body.text) msg.text = S(c.body.text, 2000);
+  const _txt = S(c.body.text, 2000);
+  if (_txt) msg.text = _txt;
   else if (c.body.img && u.media.includes(c.body.img)) msg.img = c.body.img;
   else if (c.body.audio && (u.media.includes(c.body.audio) || isVoiceIntroUrl(c.body.audio, u))) { if (!u.media.includes(c.body.audio)) u.media.push(c.body.audio); msg.audio = c.body.audio; msg.dur = Math.min(600, Math.max(1, +c.body.dur || 1)); }
   else return c.err(400, 'empty');
@@ -740,6 +772,7 @@ route('POST', '/api/media-url', {}, (c) => {
    on the profile; the audio itself is validated by isVoiceIntroUrl. */
 route('POST', '/api/voice-intro', {}, (c) => {
   const u = c.user;
+  if (!u.me) return c.err(400, 'no_profile'); // voice intro needs a profile (u.me is null before onboarding)
   if (!rate('voice-intro:' + u.id, 20, 3600000)) return c.err(429, 'rate_limited');
   const url = c.body.url, dur = Math.round(+c.body.dur || 0);
   if (typeof url !== 'string' || !isVoiceIntroUrl(url, u) || !(dur >= 1 && dur <= 30)) return c.err(400, 'bad_media');
@@ -789,6 +822,7 @@ route('POST', '/api/verify', {}, (c) => {
 });
 route('POST', '/api/boost', {}, (c) => {
   const u = c.user;
+  if (!u.me) return c.err(400, 'no_profile'); // Boost needs a profile (u.me is null before onboarding)
   const now = Date.now();
   if (u.me.boostUntil && u.me.boostUntil > now) return c.json(200, { ok: true, until: u.me.boostUntil, active: true }); // already boosted — keep the existing end time, do not extend
   // Free while HesabPay is not connected: 1 free Boost per 7 days, active
