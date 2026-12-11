@@ -352,7 +352,7 @@ function publicProfile(u, viewer) {
     joined: u.createdAt || 0, gold: isGold(u), filters: (viewer && isGold(viewer)) ? (me.myFilters || null) : null, seen: u.seen || 0, bornMuslim: (me.bornMuslim === true || me.bornMuslim === false) ? me.bornMuslim : null,
     ver: u.ver === 2, priv: !!me.blur, womenFirst: !!me.womenFirst, photos: (!me.blur || unlocked) ? (me.photos || []) : [], dist: dist, online: Date.now() - (u.seen || 0) < 120000, boosted: isBoosted(u), voiceIntro: me.voiceIntro || null };
 }
-function ownMe(u) { const o = Object.assign({}, u.me, { id: u.id, contact: u.contact, ver: u.ver, gold: isGold(u), done: true, joined: u.createdAt || 0 }); delete o.lat; delete o.lng; o.loc = validLoc(u.me.lat, u.me.lng); o.limits = limitsView(u); const promo = GOLD_ENABLED && Date.now() < GOLD_PROMO_UNTIL, realGold = !!u.gold && !(u.me && u.me.goldUntil && u.me.goldUntil <= Date.now()); o.goldPromo = promo && !realGold; if (promo && !realGold) o.goldUntil = GOLD_PROMO_UNTIL; o.goldEnabled = GOLD_ENABLED; return o; }
+function ownMe(u) { const o = Object.assign({}, u.me, { id: u.id, contact: u.contact, ver: u.ver, gold: isGold(u), done: true, joined: u.createdAt || 0 }); delete o.lat; delete o.lng; delete o._pw; o.loc = validLoc(u.me.lat, u.me.lng); o.limits = limitsView(u); const promo = GOLD_ENABLED && Date.now() < GOLD_PROMO_UNTIL, realGold = !!u.gold && !(u.me && u.me.goldUntil && u.me.goldUntil <= Date.now()); o.goldPromo = promo && !realGold; if (promo && !realGold) o.goldUntil = GOLD_PROMO_UNTIL; o.goldEnabled = GOLD_ENABLED; return o; }
 function stateFor(u) {
   const matches = {}; for (const k of matchesOf(u.id)) { const m = db.matches[k], o = otherOf(k, u.id); matches[o] = { t: m.t, firstReal: m.firstReal || 0, unread: m.msgs.filter(x => x.from !== u.id && !x.readAt).length, msgs: m.msgs.map(x => viewMsg(x, u.id)) }; }
   const acted = {}; for (const k in u.reacts) acted[k] = u.reacts[k];
@@ -471,12 +471,21 @@ async function verifyOtpEmail(contact, code) {
    /auth/v1/user) and, on success, sign the user into the Hamdam app with the
    exact same find-or-create + session logic as the OTP verify route. The
    Google Client Secret is never used here — it lives only in Supabase. */
-function sessionForContact(contact) {
+/* ---------- password sign-in (additive; OTP flow unchanged) ----------
+   Hash stored as u.me._pw = 'saltHex:hashHex' (scrypt). Stripped in
+   ownMe; publicProfile is an explicit allowlist so it never leaks.
+   Set via POST /api/auth/verify {password, profile} after OTP check
+   (sign-up + forgot-password). Sign in via POST /api/auth/password. */
+function hashPw(pw) { const salt = crypto.randomBytes(16); return salt.toString('hex') + ':' + crypto.scryptSync(String(pw), salt, 64).toString('hex'); }
+function checkPw(pw, stored) { try { const p = String(stored || '').split(':'); if (p.length !== 2) return false; const h = crypto.scryptSync(String(pw), Buffer.from(p[0], 'hex'), 64); const e = Buffer.from(p[1], 'hex'); return h.length === e.length && crypto.timingSafeEqual(h, e); } catch (e) { return false; } }
+function findOrCreateUser(contact) {
   let u = Object.values(db.users).find(x => x.contact === contact);
-  let created = false;
-  if (!u) { u = db.users[db.seq] = { id: db.seq++, contact, me: null, ver: 0, gold: false, blocked: {}, reacts: {}, hist: [], unlocked: {}, media: [], createdAt: Date.now(), compliments: {}, reactAt: {}, visits: {} }; created = true; }
+  if (!u) { u = db.users[db.seq] = { id: db.seq++, contact, me: null, ver: 0, gold: false, blocked: {}, reacts: {}, hist: [], unlocked: {}, media: [], createdAt: Date.now(), compliments: {}, reactAt: {}, visits: {} }; notifyAdmin('signup', u.id, 'New user signed up: ' + contact); }
+  return u;
+}
+function sessionForContact(contact) {
+  const u = findOrCreateUser(contact);
   const token = crypto.randomBytes(32).toString('hex'); db.sessions[token] = { uid: u.id, iat: Date.now() };
-  if (created) notifyAdmin('signup', u.id, 'New user signed up: ' + contact);
   save();
   return token;
 }
@@ -522,6 +531,30 @@ route('POST', '/api/auth/verify', { anon: true }, async (c) => {
     if (S(c.body.code, 6) !== o.code) return c.err(400, 'bad_code');
     delete otps[contact];
   }
+  const pw = typeof c.body.password === 'string' ? c.body.password : '';
+  if (pw && pw.length < 6) return c.err(400, 'password_short');
+  const u = findOrCreateUser(contact);
+  if (pw || (c.body.profile && typeof c.body.profile === 'object')) {
+    if (!u.me) u.me = {};
+    if (pw) u.me._pw = hashPw(pw);
+    const pr = c.body.profile || {};
+    if (!u.me.name && S(pr.name, 24)) u.me.name = S(pr.name, 24);
+    if (!u.me.lastName && S(pr.lastName, 24)) u.me.lastName = S(pr.lastName, 24);
+    const pa = Math.floor(+pr.age); if (!u.me.age && pa >= 18 && pa <= 120) u.me.age = pa;
+    if ((!u.me.photos || !u.me.photos.length) && typeof pr.photo === 'string' && pr.photo.length < 600000) {
+      const nm = saveDataUrl(pr.photo, 400000, 'image/');
+      if (nm) { const url = mediaUrl(nm); u.media.push(url); u.me.photos = [url]; }
+    }
+  }
+  c.json(200, { token: sessionForContact(contact) });
+});
+route('POST', '/api/auth/password', { anon: true }, async (c) => {
+  const contact = S(c.body.contact, 120).toLowerCase();
+  if (!/^\S+@\S+\.\S+$/.test(contact)) return c.err(400, 'bad_contact');
+  if (!rate('pw:' + contact, 10, 3600000) || !rate('pwip:' + c.ip, 40, 3600000)) return c.err(429, 'rate_limited');
+  const u = Object.values(db.users).find(x => x.contact === contact);
+  if (!u || !u.me || !u.me._pw) return c.err(401, 'no_password');
+  if (!checkPw(typeof c.body.password === 'string' ? c.body.password : '', u.me._pw)) return c.err(401, 'bad_password');
   c.json(200, { token: sessionForContact(contact) });
 });
 route('POST', '/api/auth/oauth', { anon: true }, async (c) => {
@@ -583,7 +616,7 @@ route('PUT', '/api/me', {}, (c) => {
     bornMuslim: b.bornMuslim === true ? true : b.bornMuslim === false ? false : (prev.bornMuslim === true || prev.bornMuslim === false ? prev.bornMuslim : null),
     q: Array.isArray(b.q) ? b.q.filter(function (x) { return Array.isArray(x) && x[0] && x[1]; }).map(function (x) { return [S(x[0], 60), S(x[1], 120)]; }).filter(function (x) { return x[0] && x[1]; }).slice(0, 5) : (Array.isArray(prev.q) ? prev.q : []),
     myFilters: (() => { const mf = b.myFilters; if (mf === undefined) return prev.myFilters || null; if (!mf || typeof mf !== 'object') return null; const pick = (src, keys) => { const o = {}; for (const k of keys) if (src[k] !== undefined) o[k] = src[k]; return o; }; return { f: pick(mf.f || {}, ['min', 'max', 'country', 'state', 'nationality', 'hmin', 'hmax', 'marital', 'children', 'grewUp', 'lang', 'edu', 'profession', 'int', 'marriagePlans', 'relocationPlans', 'familyPlans', 'prayer', 'dress', 'diet', 'smoke', 'drink', 'sect', 'ethnicity']), fg: pick(mf.fg || {}, ['liked', 'bio', 'online', 'goldMember', 'justJoined', 'priv', 'ver', 'born']), fmode: mf.fmode === 'gold' ? 'gold' : 'simple' }; })(),
-    goldUntil: prev.goldUntil || 0, boostUntil: prev.boostUntil || 0, boostLastAt: prev.boostLastAt || 0, voiceIntro: voiceIntro, verifyVideo: prev.verifyVideo || null, limits: normLimits(prev.limits), travel: travel, blur: !!b.blur, womenFirst: !!b.womenFirst, incog: !!b.incog, dist: b.dist !== false, theme: ['dark', 'light'].includes(b.theme) ? b.theme : '', lang: b.lang === 'en' ? 'en' : 'ps', photos
+    _pw: prev._pw || '', goldUntil: prev.goldUntil || 0, boostUntil: prev.boostUntil || 0, boostLastAt: prev.boostLastAt || 0, voiceIntro: voiceIntro, verifyVideo: prev.verifyVideo || null, limits: normLimits(prev.limits), travel: travel, blur: !!b.blur, womenFirst: !!b.womenFirst, incog: !!b.incog, dist: b.dist !== false, theme: ['dark', 'light'].includes(b.theme) ? b.theme : '', lang: b.lang === 'en' ? 'en' : 'ps', photos
   };
   if (loc.lat == null) { delete u.me.lat; delete u.me.lng; } else { u.me.lat = loc.lat; u.me.lng = loc.lng; }
   save(); c.json(200, { me: ownMe(u) });
