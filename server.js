@@ -76,7 +76,9 @@ const HESABPAY_BASE = process.env.HESABPAY_BASE_URL || (process.env.HESABPAY_ENV
 const HESABPAY_FALLBACK_RATE = 70;   // AFN per USD — used only if the live rate fetch fails
 const APP_URL = 'https://fastidious-pixie-4c8929.netlify.app';   // return URL host for Gold payments
 function isGold(u) { if (!u) return false; if (!GOLD_ENABLED) return false; if (Date.now() < GOLD_PROMO_UNTIL) return true; return !!u.gold && !(u.me && u.me.goldUntil && u.me.goldUntil <= Date.now()); }
-function isBoosted(u) { return !!u && !!u.me && !!u.me.boostUntil && u.me.boostUntil > Date.now(); }
+const BOOST_MS = 3 * 3600000, BOOST_CD = 86400000; // Boost: 3 hours, once per 24 hours
+function boostUntilEff(me) { if (!me || !me.boostUntil) return 0; const cap = me.boostLastAt ? me.boostLastAt + BOOST_MS : 0; return cap && me.boostUntil > cap ? cap : me.boostUntil; } // cap old 24h boosts at start+3h
+function isBoosted(u) { return !!u && !!u.me && boostUntilEff(u.me) > Date.now(); }
 
 /* ---------- like limits (Hamid's rules, 2026-11-09) ----------
    Gold users: 100 likes; free users: 10 likes (a super-like counts as a
@@ -904,13 +906,14 @@ route('POST', '/api/boost', {}, (c) => {
   const u = c.user;
   if (!u.me) return c.err(400, 'no_profile'); // Boost needs a profile (u.me is null before onboarding)
   const now = Date.now();
-  if (u.me.boostUntil && u.me.boostUntil > now) return c.json(200, { ok: true, until: u.me.boostUntil, active: true }); // already boosted — keep the existing end time, do not extend
-  // Free while HesabPay is not connected: 1 free Boost per 7 days, active
-  // 24 hours. No payment is taken here — when paid Boost is added, gate it
+  const eff = boostUntilEff(u.me);
+  if (eff > now) return c.json(200, { ok: true, until: eff, active: true }); // already boosted — keep the existing end time, do not extend
+  // Free while HesabPay is not connected: 1 free Boost per 24 hours, active
+  // 3 hours. No payment is taken here — when paid Boost is added, gate it
   // there (HesabPay), not here.
-  const last = u.me.boostLastAt || 0, cd = 7 * 86400000;
+  const last = u.me.boostLastAt || 0, cd = BOOST_CD;
   if (last && now - last < cd) return c.json(403, { error: 'boost_cooldown', nextAt: last + cd });
-  u.me.boostUntil = now + 24 * 3600000; u.me.boostLastAt = now; save();
+  u.me.boostUntil = now + BOOST_MS; u.me.boostLastAt = now; save();
   c.json(200, { ok: true, until: u.me.boostUntil, nextAt: now + cd });
 });
 route('POST', '/api/checkout', {}, async (c) => {
