@@ -541,10 +541,7 @@ route('POST', '/api/auth/verify', { anon: true }, async (c) => {
     if (!u.me.name && S(pr.name, 24)) u.me.name = S(pr.name, 24);
     if (!u.me.lastName && S(pr.lastName, 24)) u.me.lastName = S(pr.lastName, 24);
     const pa = Math.floor(+pr.age); if (!u.me.age && pa >= 18 && pa <= 120) u.me.age = pa;
-    if ((!u.me.photos || !u.me.photos.length) && typeof pr.photo === 'string' && pr.photo.length < 600000) {
-      const nm = saveDataUrl(pr.photo, 400000, 'image/');
-      if (nm) { const url = mediaUrl(nm); u.media.push(url); u.me.photos = [url]; }
-    }
+    // No photo at sign-up (Hamid 2026-12-12): photos come in onboarding.
   }
   c.json(200, { token: sessionForContact(contact) });
 });
@@ -575,9 +572,12 @@ route('GET', '/api/me', {}, (c) => {
   c.json(200, { me: hasProfile(u) ? ownMe(u) : null, state: stateFor(u), cursor: q.length ? q[q.length - 1].id : 0, compliments });
 });
 route('PUT', '/api/me', {}, (c) => {
-  const b = c.body, u = c.user, age = Math.floor(+b.age);
-  if (!(age >= 18 && age <= 120)) return c.err(400, 'age_invalid');
+  const b = c.body, u = c.user;
   const prev = u.me || {};
+  // Identity is set once at sign-up and immutable afterwards (Hamid
+  // 2026-12-12): existing name/lastName/age always win over the body.
+  const age = prev.age ? prev.age : Math.floor(+b.age);
+  if (!(age >= 18 && age <= 120)) return c.err(400, 'age_invalid');
   var travel = (prev.travel && typeof prev.travel === 'object') ? prev.travel : null;
   if (b.travel !== undefined) {
     if (b.travel === null) travel = null;
@@ -601,7 +601,7 @@ route('PUT', '/api/me', {}, (c) => {
   }
   const photos = [...new Set((Array.isArray(b.photos) ? b.photos : []).filter(x => u.media.includes(x)))].slice(0, 6);
   u.me = {
-    name: S(b.name, 24) || 'You', lastName: S(b.lastName, 24), age, country: S(b.country, 40), state: S(b.state, 40), job: S(b.job, 30), edu: S(b.edu, 40),
+    name: prev.name || S(b.name, 24) || 'You', lastName: prev.lastName || S(b.lastName, 24), age, country: S(b.country, 40), state: S(b.state, 40), job: S(b.job, 30), edu: S(b.edu, 40),
     marital: ['single', 'divorced', 'widowed', 'engaged', 'married', 'separated', 'annulled'].includes(b.marital) ? b.marital : '', children: ['none', 'have', 'want'].includes(b.children) ? b.children : '',
     height: Math.max(0, Math.min(250, Math.floor(+b.height) || prev.height || 0)),
     smoke: ['no', 'sometimes', 'yes'].includes(b.smoke) ? b.smoke : '', drink: ['no', 'sometimes', 'yes'].includes(b.drink) ? b.drink : '', exercise: ['never', 'sometimes', 'regular', 'daily'].includes(b.exercise) ? b.exercise : '', pets: ['none', 'dog', 'cat', 'other'].includes(b.pets) ? b.pets : '',
