@@ -429,7 +429,9 @@ const routes = [];
 const route = (method, pattern, opts, fn) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), opts, fn });
 
 /* ---------- OTP via Supabase Auth (production) ----------
-   Supabase Auth sends the 8-digit code by e-mail and owns verification.
+   Supabase Auth sends the 6-digit code by e-mail and owns verification.
+   Supabase mailer_otp_length must be 6 (its minimum; 4-digit codes are
+   not supported by Supabase Auth).
    The code is never generated, stored, logged or returned by this server.
    NOTE: Supabase's built-in e-mail only delivers to project team members
    (2/hour). For real users, configure a custom SMTP server in the Supabase
@@ -500,7 +502,7 @@ route('POST', '/api/auth/start', { anon: true }, async (c) => {
     try { await sendOtpEmail(contact); } catch (e) { console.error('otp send failed for', contact + ':', e.message); return c.err(500, 'server_error'); }
     return c.json(200, { ok: true });
   }
-  const code = String(10000000 + crypto.randomInt(90000000));   // 8 digits, matching Supabase Auth OTP length
+  const code = String(100000 + crypto.randomInt(900000));   // 6 digits, matching Supabase Auth OTP length
   otps[contact] = { code, exp: Date.now() + 600000, tries: 0 };
   c.json(200, DEV_OTP ? { ok: true, devCode: code } : { ok: true });   // DEV_OTP=1 only, local dev
 });
@@ -509,12 +511,13 @@ route('POST', '/api/auth/verify', { anon: true }, async (c) => {
   if (!rate('verifyip:' + c.ip, 40, 3600000)) return c.err(429, 'rate_limited');
   if (USE_SB) {
     let ok = false;
+    // 6-digit now; 8 accepted only for codes emailed before the change
     try { ok = await verifyOtpEmail(contact, S(c.body.code, 8)); } catch (e) { console.error('otp verify failed for', contact + ':', e.message); return c.err(500, 'server_error'); }
     if (!ok) return c.err(400, 'bad_code');
   } else {
     const o = otps[contact];
     if (!o || o.exp < Date.now() || ++o.tries > 5) return c.err(400, 'bad_code');
-    if (S(c.body.code, 8) !== o.code) return c.err(400, 'bad_code');
+    if (S(c.body.code, 6) !== o.code) return c.err(400, 'bad_code');
     delete otps[contact];
   }
   c.json(200, { token: sessionForContact(contact) });
@@ -620,7 +623,14 @@ route('GET', '/api/profile/:id', {}, (c) => {
   c.json(200, { profile: publicProfile(o, u) });
 });
 route('GET', '/api/likes-you', {}, (c) => {
-  const u = c.user; if (!isGold(u)) return c.json(200, { ids: [] }); const ids = []; // free users get an empty list (the live app has no 403 handler here — a 403 breaks its boot)
+  // Likes-you is NOT Gold-gated: Gold is OFF (GOLD_ENABLED=false), so a
+  // Gold gate hid every liker from every user forever — likers vanished
+  // from Likes on every reload (only the live 'like' event showed them,
+  // briefly, until the next refreshData). A liker stays listed until the
+  // viewer acts on them (like-back -> match, pass dismisses) or either
+  // side unmatches/blocks. If Likes is ever made a Gold perk again,
+  // re-gate here AND in the client's Explore likes sections.
+  const u = c.user; const ids = [];
   for (const o of Object.values(db.users)) { if (o.id !== u.id && hasProfile(o) && !isBlocked(u.id, o.id) && (o.reacts[u.id] === 'like' || o.reacts[u.id] === 'super') && !u.reacts[o.id]) ids.push({ id: o.id, t: (o.reactAt && o.reactAt[u.id]) || 0 }); }
   c.json(200, { ids });
 });
